@@ -1,0 +1,100 @@
+{
+  description = "Basic template";
+  inputs = {
+    nixpkgs.url = "github:nixos/nixpkgs/nixpkgs-unstable";
+    git-hooks = {
+      url = "github:cachix/git-hooks.nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+    treefmt-nix = {
+      url = "github:numtide/treefmt-nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+  };
+  outputs = {
+    self,
+    nixpkgs,
+    git-hooks,
+    treefmt-nix,
+  }: let
+    supportSystems = [
+      "x86_64-linux"
+      "aarch64-darwin"
+    ];
+    forAllSystems = nixpkgs.lib.genAttrs supportSystems;
+    pkgsFor = system:
+      import nixpkgs {
+        inherit system;
+      };
+    treefmtEval = forAllSystems (system:
+      treefmt-nix.lib.evalModule (pkgsFor system) {
+        projectRootFile = "flake.nix";
+        programs = {
+          alejandra.enable = true;
+          clang-format.enable = true;
+          statix.enable = true;
+        };
+        settings.formatter.clang-format = {
+          includes = ["*.ino"];
+          options = [
+            "-i"
+            "--assume-filename=foo.cpp"
+          ];
+        };
+      });
+  in {
+    devShells = forAllSystems (
+      system: let
+        pkgs = pkgsFor system;
+        inherit (self.checks.${system}.pre-commit-check) shellHook enabledPackages;
+        arduinoNew = pkgs.writeShellApplication {
+          name = "arduino-new";
+          runtimeInputs = [pkgs.arduino-cli];
+          text = ''
+            if [ $# -lt 1 ]; then
+              echo "Usage: arduino-new <project-name> [fqbn]"
+              exit 1
+            fi
+
+            NAME="$1"
+            FQBN="''${2:-arduino:avr:uno}"
+
+            arduino-cli sketch new "$NAME"
+            cat <<EOF > "$NAME/sketch.yaml"
+              default_fqbn: $FQBN
+              default_port: /dev/ttyACM0
+            EOF
+            echo "Created $NAME with FQBN: $FQBN"
+          '';
+        };
+      in {
+        default = pkgs.mkShell {
+          inherit shellHook;
+          buildInputs = enabledPackages;
+          packages = with pkgs; [
+            arduino-cli
+            arduino-language-server
+            arduinoNew
+            clang-tools
+          ];
+        };
+      }
+    );
+
+    formatter = forAllSystems (system: treefmtEval.${system}.config.build.wrapper);
+    checks = forAllSystems (system: {
+      pre-commit-check = git-hooks.lib.${system}.run {
+        src = ./.;
+        hooks = {
+          treefmt = {
+            enable = true;
+            package = treefmtEval.${system}.config.build.wrapper;
+          };
+
+          deadnix.enable = true;
+        };
+      };
+      formatting = treefmtEval.${system}.config.build.check self;
+    });
+  };
+}
